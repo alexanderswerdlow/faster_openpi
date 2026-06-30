@@ -4,6 +4,7 @@ import re
 from typing import Protocol, runtime_checkable
 
 import flax.traverse_util
+import jax
 import numpy as np
 
 import openpi.models.model as _model
@@ -50,6 +51,7 @@ class CheckpointWeightLoader(WeightLoader):
     def load(self, params: at.Params) -> at.Params:
         # We are loading np.ndarray and relying on the training code to properly convert and shard the params.
         loaded_params = _model.restore_params(download.maybe_download(self.params_path), restore_type=np.ndarray)
+        loaded_params = _maybe_resize_positional_embeddings(loaded_params, params)
         # Add all missing LoRA weights.
         return _merge_params(loaded_params, params, missing_regex=".*lora.*")
 
@@ -102,3 +104,46 @@ def _merge_params(loaded_params: at.Params, params: at.Params, *, missing_regex:
             result[k] = flat_ref[k]
 
     return flax.traverse_util.unflatten_dict(result, sep="/")
+
+
+def _maybe_resize_positional_embeddings(loaded_params: at.Params, params: at.Params) -> at.Params:
+    flat_loaded = flax.traverse_util.flatten_dict(loaded_params, sep="/")
+    flat_ref = flax.traverse_util.flatten_dict(params, sep="/")
+
+    key = "PaliGemma/img/pos_embedding"
+    if key not in flat_loaded or key not in flat_ref:
+        return loaded_params
+
+    loaded_value = flat_loaded[key]
+    ref_value = flat_ref[key]
+    if loaded_value.shape == ref_value.shape:
+        return loaded_params
+
+    resized_value = _resize_siglip_pos_embedding(loaded_value, ref_value.shape)
+    if resized_value is None:
+        return loaded_params
+
+    logger.info("Resized %s from %s to %s", key, loaded_value.shape, ref_value.shape)
+    flat_loaded[key] = resized_value.astype(ref_value.dtype) if resized_value.dtype != ref_value.dtype else resized_value
+    return flax.traverse_util.unflatten_dict(flat_loaded, sep="/")
+
+
+def _resize_siglip_pos_embedding(pos_embedding: np.ndarray, target_shape: tuple[int, ...]) -> np.ndarray | None:
+    if pos_embedding.ndim != 3 or len(target_shape) != 3:
+        return None
+    if pos_embedding.shape[0] != target_shape[0] or pos_embedding.shape[2] != target_shape[2]:
+        return None
+
+    src_tokens = pos_embedding.shape[1]
+    dst_tokens = target_shape[1]
+    if src_tokens == dst_tokens:
+        return pos_embedding
+
+    src_hw = int(np.sqrt(src_tokens))
+    dst_hw = int(np.sqrt(dst_tokens))
+    if src_hw * src_hw != src_tokens or dst_hw * dst_hw != dst_tokens:
+        return None
+
+    src_grid = np.asarray(pos_embedding, dtype=np.float32).reshape(pos_embedding.shape[0], src_hw, src_hw, pos_embedding.shape[2])
+    resized_grid = jax.image.resize(src_grid, (target_shape[0], dst_hw, dst_hw, target_shape[2]), method="bicubic")
+    return np.asarray(resized_grid, dtype=np.float32).reshape(target_shape)

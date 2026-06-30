@@ -99,7 +99,7 @@ class Pi0FASTConfig(_model.BaseModelConfig):
 
     @override
     def inputs_spec(self, *, batch_size: int = 1) -> tuple[_model.Observation, _model.Actions]:
-        image_spec = jax.ShapeDtypeStruct([batch_size, *_model.IMAGE_RESOLUTION, 3], jnp.float32)
+        image_spec = jax.ShapeDtypeStruct([batch_size, *self.image_resolution, 3], jnp.float32)
         image_mask_spec = jax.ShapeDtypeStruct([batch_size], jnp.bool_)
 
         with at.disable_typechecking():
@@ -134,13 +134,15 @@ class Pi0FASTConfig(_model.BaseModelConfig):
 class Pi0FAST(_model.BaseModel):
     def __init__(self, config: Pi0FASTConfig, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
+        self.image_resolution = config.image_resolution
+        model_dtype = jnp.bfloat16 if jnp.dtype(config.dtype) == jnp.dtype("bfloat16") else config.dtype
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         # TODO: rewrite gemma in NNX. For now, use bridge.
         llm = nnx_bridge.ToNNX(
             _gemma.Module(
                 **paligemma_config,
-                embed_dtype=config.dtype,
-                cache_dtype=config.dtype,
+                embed_dtype=model_dtype,
+                cache_dtype=model_dtype,
             )
         )
         llm.lazy_init(rngs=rngs, method="init")
@@ -150,7 +152,7 @@ class Pi0FAST(_model.BaseModel):
                 variant="So400m/14",
                 pool_type="none",
                 scan=True,
-                dtype_mm=config.dtype,
+                dtype_mm=model_dtype,
             )
         )
         img.lazy_init(next(iter(config.fake_obs().images.values())), train=False, rngs=rngs)
@@ -199,7 +201,11 @@ class Pi0FAST(_model.BaseModel):
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ) -> at.Float[at.Array, "*b ah"]:
         observation = _model.preprocess_observation(
-            rng, observation, train=train, image_keys=list(observation.images.keys())
+            rng,
+            observation,
+            train=train,
+            image_keys=list(observation.images.keys()),
+            image_resolution=self.image_resolution,
         )
 
         # Compute inputs: one big forward pass of prefix + suffix at once
@@ -243,7 +249,11 @@ class Pi0FAST(_model.BaseModel):
     ) -> _model.Actions:
         # TODO: this is a hack to get the image keys.
         observation = _model.preprocess_observation(
-            None, observation, train=False, image_keys=list(observation.images.keys())
+            None,
+            observation,
+            train=False,
+            image_keys=list(observation.images.keys()),
+            image_resolution=self.image_resolution,
         )
 
         # embed inputs

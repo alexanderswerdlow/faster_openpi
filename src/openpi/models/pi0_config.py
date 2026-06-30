@@ -20,6 +20,7 @@ class Pi0Config(_model.BaseModelConfig):
     dtype: str = "bfloat16"
     paligemma_variant: _gemma.Variant = "gemma_2b"
     action_expert_variant: _gemma.Variant = "gemma_300m"
+    siglip_variant: str = "So400m/14"
 
     # Set the model specific defaults.
     action_dim: int = 32
@@ -29,6 +30,7 @@ class Pi0Config(_model.BaseModelConfig):
     # - the state input is part of the discrete language tokens rather than a continuous input that is part of the suffix
     # - the action expert uses adaRMSNorm to inject the flow matching timestep
     pi05: bool = False
+    reuse_sampling_prefix: bool = True
     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
     discrete_state_input: bool = None  # type: ignore
 
@@ -37,6 +39,8 @@ class Pi0Config(_model.BaseModelConfig):
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:
             object.__setattr__(self, "discrete_state_input", self.pi05)
+        if self.pi05 and not self.discrete_state_input:
+            print("WARNING: pi05 should generally have discrete_state_input=True")
 
     @property
     @override
@@ -53,7 +57,7 @@ class Pi0Config(_model.BaseModelConfig):
 
     @override
     def inputs_spec(self, *, batch_size: int = 1) -> tuple[_model.Observation, _model.Actions]:
-        image_spec = jax.ShapeDtypeStruct([batch_size, *_model.IMAGE_RESOLUTION, 3], jnp.float32)
+        image_spec = jax.ShapeDtypeStruct([batch_size, *self.image_resolution, 3], jnp.float32)
         image_mask_spec = jax.ShapeDtypeStruct([batch_size], jnp.bool_)
 
         with at.disable_typechecking():
@@ -76,29 +80,44 @@ class Pi0Config(_model.BaseModelConfig):
 
         return observation_spec, action_spec
 
+    def uses_lora(self) -> bool:
+        return _gemma.is_lora_variant(self.paligemma_variant) or _gemma.is_lora_variant(self.action_expert_variant)
+
+    def get_lora_trainable_filter(self, *, action_expert_only: bool = False) -> nnx.filterlib.Filter:
+        if not self.uses_lora():
+            raise ValueError("LoRA trainable filter requested for a non-LoRA model config")
+        filters = [nnx.Param, nnx_utils.PathRegex(".*lora.*")]
+        if action_expert_only:
+            if not _gemma.is_lora_variant(self.action_expert_variant):
+                raise ValueError("action_expert_only=True requires a LoRA action expert variant")
+            filters.append(nnx_utils.PathRegex(".*llm.*_1.*"))
+        return nnx.All(*filters)
+
+    def get_lora_only_freeze_filter(self, *, action_expert_only: bool = False) -> nnx.filterlib.Filter:
+        return nnx.All(nnx.Param, nnx.Not(self.get_lora_trainable_filter(action_expert_only=action_expert_only)))
+
     def get_freeze_filter(self) -> nnx.filterlib.Filter:
         """Returns the freeze filter based on the model config."""
         filters = []
-        has_lora = False
+        gemma_uses_lora = _gemma.is_lora_variant(self.paligemma_variant)
+        action_expert_uses_lora = _gemma.is_lora_variant(self.action_expert_variant)
         gemma_params_filter = nnx_utils.PathRegex(".*llm.*")
         action_expert_params_filter = nnx_utils.PathRegex(".*llm.*_1.*")
-        if "lora" in self.paligemma_variant:
+        if gemma_uses_lora:
             filters.append(
                 gemma_params_filter,
             )
-            if "lora" not in self.action_expert_variant:
+            if not action_expert_uses_lora:
                 # If only freeze gemma params, exclude action expert params.
                 filters.append(
                     nnx.Not(action_expert_params_filter),
                 )
-            has_lora = True
-        elif "lora" in self.action_expert_variant:
+        elif action_expert_uses_lora:
             filters.append(
                 action_expert_params_filter,
             )
-            has_lora = True
 
-        if has_lora:
+        if self.uses_lora():
             # If any lora is used, exclude all lora params.
             filters.append(
                 nnx.Not(nnx_utils.PathRegex(".*lora.*")),

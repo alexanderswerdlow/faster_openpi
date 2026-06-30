@@ -52,7 +52,28 @@ class Config:
     lora_configs: dict[str, lora.LoRAConfig] = dataclasses.field(default_factory=dict)
 
 
-Variant = Literal["dummy", "gemma_300m", "gemma_300m_lora", "gemma_2b", "gemma_2b_lora"]
+Variant = Literal["dummy", "gemma_20m", "gemma_80m", "gemma_250m", "gemma_300m", "gemma_300m_lora", "gemma_2b", "gemma_2b_lora"]
+
+LORA_VARIANTS = frozenset(
+    (
+        "gemma_20m_lora",
+        "gemma_80m_lora",
+        "gemma_250m_lora",
+        "gemma_300m_lora",
+        "gemma_2b_lora",
+    )
+)
+
+
+def is_lora_variant(variant: Variant) -> bool:
+    return variant in LORA_VARIANTS
+
+
+def _make_lora_configs(rank: int) -> dict[str, lora.LoRAConfig]:
+    return {
+        "attn": lora.LoRAConfig(rank=rank, alpha=float(rank)),
+        "ffn": lora.LoRAConfig(rank=rank, alpha=float(rank)),
+    }
 
 
 def get_config(variant: Variant) -> Config:
@@ -65,6 +86,70 @@ def get_config(variant: Variant) -> Config:
             num_heads=8,
             num_kv_heads=1,
             head_dim=16,
+        )
+
+
+    if variant == "gemma_20m":
+        # ~18M params (mostly embedding table); for fast debugging / CI.
+        return Config(
+            width=64,
+            depth=4,
+            mlp_dim=128,
+            num_heads=8,
+            num_kv_heads=1,
+            head_dim=16,
+        )
+    if variant == "gemma_20m_lora":
+        return Config(
+            width=64,
+            depth=4,
+            mlp_dim=128,
+            num_heads=8,
+            num_kv_heads=1,
+            head_dim=16,
+            lora_configs=_make_lora_configs(8),
+        )
+
+    if variant == "gemma_80m":
+        # ~90M params (including embedding table); good for quick toy RL runs.
+        return Config(
+            width=256,
+            depth=8,
+            mlp_dim=1024,
+            num_heads=4,
+            num_kv_heads=1,
+            head_dim=64,
+        )
+    if variant == "gemma_80m_lora":
+        return Config(
+            width=256,
+            depth=8,
+            mlp_dim=1024,
+            num_heads=4,
+            num_kv_heads=1,
+            head_dim=64,
+            lora_configs=_make_lora_configs(16),
+        )
+
+    if variant == "gemma_250m":
+        # ~240M params (including embedding table); medium-sized but still fast(er) to iterate on.
+        return Config(
+            width=512,
+            depth=12,
+            mlp_dim=2048,
+            num_heads=8,
+            num_kv_heads=1,
+            head_dim=64,
+        )
+    if variant == "gemma_250m_lora":
+        return Config(
+            width=512,
+            depth=12,
+            mlp_dim=2048,
+            num_heads=8,
+            num_kv_heads=1,
+            head_dim=64,
+            lora_configs=_make_lora_configs(32),
         )
     if variant == "gemma_300m":
         # 311M params
@@ -93,7 +178,7 @@ def get_config(variant: Variant) -> Config:
             num_heads=8,
             num_kv_heads=1,
             head_dim=256,
-            lora_configs={"attn": lora.LoRAConfig(rank=16, alpha=16.0), "ffn": lora.LoRAConfig(rank=16, alpha=16.0)},
+            lora_configs=_make_lora_configs(16),
         )
     if variant == "gemma_300m_lora":
         # 311M params
@@ -104,9 +189,17 @@ def get_config(variant: Variant) -> Config:
             num_heads=8,
             num_kv_heads=1,
             head_dim=256,
-            lora_configs={"attn": lora.LoRAConfig(rank=32, alpha=32.0), "ffn": lora.LoRAConfig(rank=32, alpha=32.0)},
+            lora_configs=_make_lora_configs(32),
         )
     raise ValueError(f"Unknown variant: {variant}")
+
+
+
+def _to_jax_dtype(dtype):
+    normalized_dtype = jnp.dtype(dtype)
+    if normalized_dtype == jnp.dtype("bfloat16"):
+        return jnp.bfloat16
+    return normalized_dtype
 
 
 @at.typecheck
@@ -341,7 +434,7 @@ class Module(nn.Module):
     """Transformer model, supporting a mixture of different weights for different tokens."""
 
     configs: Sequence[Config]  # list of configs, one for each expert
-    embed_dtype: str
+    embed_dtype: object
 
     dropout: float = 0.0
     dropout_bdims: tuple[int, ...] = ()  # Every float is dropped independently.
@@ -383,7 +476,7 @@ class Module(nn.Module):
 
     @at.typecheck
     def embed(self, tokens: at.Int[at.Array, "b t"]) -> at.Float[at.Array, "b t d"]:
-        return self.embedder.encode(tokens).astype(self.embed_dtype)
+        return self.embedder.encode(tokens).astype(_to_jax_dtype(self.embed_dtype))
 
     @at.typecheck
     def __call__(
@@ -397,14 +490,16 @@ class Module(nn.Module):
         kv_cache: KVCache | None = None,
         deterministic: bool = True,
     ) -> tuple[Sequence[at.Float[at.Array, "b _t _d"] | None], KVCache]:
-        embedded = jax.tree.map(lambda e: e.astype(self.embed_dtype), embedded)
+        embed_dtype = _to_jax_dtype(self.embed_dtype)
+        embedded = jax.tree.map(lambda e: e.astype(embed_dtype), embedded)
         mask = jnp.asarray(mask)[:, None, :, :]
         if adarms_cond is None:
             adarms_cond = [None] * len(self.configs)
 
         embedded, kv_cache = self.layers(embedded, kv_cache, positions, mask, adarms_cond, deterministic)
 
-        assert all(e.dtype == jnp.dtype(self.embed_dtype) for e in embedded if e is not None)
+        expected_dtype = jnp.dtype(_to_jax_dtype(self.embed_dtype))
+        assert all(e.dtype == expected_dtype for e in embedded if e is not None)
 
         return [
             f(e, a)[0] if e is not None else e for f, e, a in zip(self.final_norms, embedded, adarms_cond, strict=True)

@@ -50,6 +50,43 @@ def test_lora_einsum_same_output():
     assert jnp.allclose(output, output_lora)
 
 
+def test_lora_einsum_default_zero_b_same_output():
+    shape = (3, 8, 32, 4)  # (3KDH)
+    einsum = lora.Einsum(shape)
+    einsum_lora = lora.Einsum(shape, lora_config=lora.LoRAConfig(rank=2))
+
+    key = jax.random.key(0)
+    x = jax.random.normal(key, (8, 64, 32))  # (BSD)
+    eqn = "BSD,3KDH->3BSKH"
+
+    params = einsum.init(key, eqn, x)
+    output = einsum.apply(params, eqn, x)
+
+    params_lora = einsum_lora.init(key, eqn, x)
+    output_lora = einsum_lora.apply(params_lora, eqn, x)
+
+    assert jnp.allclose(output, output_lora)
+    assert not jnp.all(params_lora["params"]["lora_a"] == 0)
+    assert jnp.all(params_lora["params"]["lora_b"] == 0)
+
+
+def test_lora_einsum_zero_b_still_gets_gradient():
+    shape = (3, 8, 32, 4)
+    module = lora.Einsum(shape, init_fn=nn.initializers.normal(stddev=0.1), lora_config=lora.LoRAConfig(rank=2))
+
+    key = jax.random.key(0)
+    x = jax.random.normal(key, (8, 64, 32))
+    eqn = "BSD,3KDH->3BSKH"
+    params = module.init(key, eqn, x)
+
+    def loss_fn(module_params):
+        out = module.apply(module_params, eqn, x)
+        return jnp.sum(out**2)
+
+    grads = jax.grad(loss_fn)(params)
+    assert jnp.any(grads["params"]["lora_b"] != 0)
+
+
 def test_lora_ffn_params_shape():
     ffn = lora.FeedForward(features=8, hidden_dim=32)
     ffn_lora = lora.FeedForward(
@@ -92,3 +129,42 @@ def test_lora_ffn_same_output():
     output_lora = ffn_lora.apply(params_lora, x)
 
     assert jnp.allclose(output, output_lora)
+
+
+def test_lora_ffn_default_zero_b_same_output():
+    ffn = lora.FeedForward(features=8, hidden_dim=32)
+    ffn_lora = lora.FeedForward(
+        features=8,
+        hidden_dim=32,
+        lora_config=lora.LoRAConfig(rank=2),
+    )
+
+    key = jax.random.key(0)
+    x = jax.random.normal(key, (2, 8))
+
+    params = ffn.init(key, x)
+    output = ffn.apply(params, x)
+
+    params_lora = ffn_lora.init(key, x)
+    output_lora = ffn_lora.apply(params_lora, x)
+
+    assert jnp.allclose(output, output_lora)
+    assert not jnp.all(params_lora["params"]["gating_einsum_lora_a"] == 0)
+    assert jnp.all(params_lora["params"]["gating_einsum_lora_b"] == 0)
+    assert not jnp.all(params_lora["params"]["linear_lora_a"] == 0)
+    assert jnp.all(params_lora["params"]["linear_lora_b"] == 0)
+
+
+def test_lora_ffn_dot_applies_scaling_value():
+    config = lora.LoRAConfig(rank=1, alpha=4.0, init_fn=nn.initializers.zeros, init_fn_b=nn.initializers.zeros)
+    ffn = lora.FeedForward(features=1, hidden_dim=1, lora_config=config)
+
+    x = jnp.array([[1.0, 2.0]])
+    w = jnp.zeros((2, 1))
+    a = jnp.ones((2, 1))
+    b = jnp.ones((1, 1))
+
+    output = ffn._dot(x, w, (a, b))
+    expected = jnp.dot(jnp.dot(x, a), b) * config.scaling_value
+
+    assert jnp.allclose(output, expected)

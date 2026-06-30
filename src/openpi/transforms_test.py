@@ -78,6 +78,42 @@ def test_tokenize_prompt():
     assert np.allclose(tok_mask, data["tokenized_prompt_mask"])
 
 
+def test_tokenize_prompt_discrete_state_batched_state():
+    tokenizer = _tokenizer.PaligemmaTokenizer(max_len=200)
+    transform = _transforms.TokenizePrompt(tokenizer, discrete_state_input=True)
+
+    state = np.zeros((2, 23), dtype=np.float32)
+    state[1] = -5.0
+    data = transform({"prompt": np.asarray("perform the task"), "state": state})
+
+    tok0, mask0 = tokenizer.tokenize("perform the task", state[0])
+    tok1, mask1 = tokenizer.tokenize("perform the task", state[1])
+    assert data["tokenized_prompt"].shape == (2, 200)
+    assert data["tokenized_prompt_mask"].shape == (2, 200)
+    assert np.allclose(data["tokenized_prompt"][0], tok0)
+    assert np.allclose(data["tokenized_prompt_mask"][0], mask0)
+    assert np.allclose(data["tokenized_prompt"][1], tok1)
+    assert np.allclose(data["tokenized_prompt_mask"][1], mask1)
+    assert not np.allclose(data["tokenized_prompt"][0], data["tokenized_prompt"][1])
+
+
+def test_tokenize_prompt_discrete_state_batched_state_and_prompt():
+    tokenizer = _tokenizer.PaligemmaTokenizer(max_len=200)
+    transform = _transforms.TokenizePrompt(tokenizer, discrete_state_input=True)
+
+    state = np.zeros((2, 23), dtype=np.float32)
+    prompt = np.asarray(["perform the task", "open the drawer"])
+    data = transform({"prompt": prompt, "state": state})
+
+    tok0, mask0 = tokenizer.tokenize(prompt[0], state[0])
+    tok1, mask1 = tokenizer.tokenize(prompt[1], state[1])
+    assert np.allclose(data["tokenized_prompt"][0], tok0)
+    assert np.allclose(data["tokenized_prompt_mask"][0], mask0)
+    assert np.allclose(data["tokenized_prompt"][1], tok1)
+    assert np.allclose(data["tokenized_prompt_mask"][1], mask1)
+    assert not np.allclose(data["tokenized_prompt"][0], data["tokenized_prompt"][1])
+
+
 def test_tokenize_no_prompt():
     transform = _transforms.TokenizePrompt(_tokenizer.PaligemmaTokenizer())
 

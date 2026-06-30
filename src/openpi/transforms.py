@@ -8,7 +8,6 @@ import jax
 import numpy as np
 from openpi_client import image_tools
 
-from openpi.models import tokenizer as _tokenizer
 from openpi.shared import array_typing as at
 from openpi.shared import normalize as _normalize
 
@@ -246,29 +245,63 @@ class AbsoluteActions(DataTransformFn):
 
 @dataclasses.dataclass(frozen=True)
 class TokenizePrompt(DataTransformFn):
-    tokenizer: _tokenizer.PaligemmaTokenizer
+    tokenizer: object
     discrete_state_input: bool = False
+
+    def _tokenize_single(self, prompt, state):
+        if isinstance(prompt, str):
+            prompt_str = prompt
+        else:
+            prompt_str = np.asarray(prompt).item()
+        return self.tokenizer.tokenize(prompt_str, state)
 
     def __call__(self, data: DataDict) -> DataDict:
         if (prompt := data.pop("prompt", None)) is None:
             raise ValueError("Prompt is required")
 
         if self.discrete_state_input:
-            if (state := data.get("state", None)) is None:
+            if "state" not in data:
                 raise ValueError("State is required.")
+            state = data["state"]
         else:
             state = None
 
-        if not isinstance(prompt, str):
-            prompt = prompt.item()
+        if state is None:
+            prompt_arr = np.asarray(prompt)
+            if prompt_arr.ndim == 0:
+                tokens, token_masks = self._tokenize_single(prompt_arr, state)
+                return {**data, "tokenized_prompt": tokens, "tokenized_prompt_mask": token_masks}
+            if prompt_arr.ndim != 1:
+                raise ValueError(f"Expected scalar or rank-1 prompt array, got shape={prompt_arr.shape}")
+            tokenized = [self._tokenize_single(prompt_arr[i], state) for i in range(prompt_arr.shape[0])]
+            tokens = np.stack([tok for tok, _ in tokenized], axis=0)
+            token_masks = np.stack([mask for _, mask in tokenized], axis=0)
+            return {**data, "tokenized_prompt": tokens, "tokenized_prompt_mask": token_masks}
 
-        tokens, token_masks = self.tokenizer.tokenize(prompt, state)
+        state_arr = np.asarray(state)
+        prompt_arr = np.asarray(prompt)
+        if state_arr.ndim == 1:
+            tokens, token_masks = self._tokenize_single(prompt_arr, state_arr)
+            return {**data, "tokenized_prompt": tokens, "tokenized_prompt_mask": token_masks}
+        if state_arr.ndim != 2:
+            raise ValueError(f"Expected state rank 1 or 2, got shape={state_arr.shape}")
+
+        if prompt_arr.ndim == 0:
+            tokenized = [self._tokenize_single(prompt_arr, state_arr[i]) for i in range(state_arr.shape[0])]
+        else:
+            if prompt_arr.ndim != 1:
+                raise ValueError(f"Expected scalar or rank-1 prompt array, got shape={prompt_arr.shape}")
+            if prompt_arr.shape[0] != state_arr.shape[0]:
+                raise ValueError(f"Prompt/state batch mismatch: {prompt_arr.shape} vs {state_arr.shape}")
+            tokenized = [self._tokenize_single(prompt_arr[i], state_arr[i]) for i in range(state_arr.shape[0])]
+        tokens = np.stack([tok for tok, _ in tokenized], axis=0)
+        token_masks = np.stack([mask for _, mask in tokenized], axis=0)
         return {**data, "tokenized_prompt": tokens, "tokenized_prompt_mask": token_masks}
 
 
 @dataclasses.dataclass(frozen=True)
 class TokenizeFASTInputs(DataTransformFn):
-    tokenizer: _tokenizer.FASTTokenizer
+    tokenizer: object
 
     def __call__(self, data: DataDict) -> DataDict:
         if (prompt := data.pop("prompt", None)) is None:
@@ -290,7 +323,7 @@ class TokenizeFASTInputs(DataTransformFn):
 
 @dataclasses.dataclass(frozen=True)
 class ExtractFASTActions(DataTransformFn):
-    tokenizer: _tokenizer.FASTTokenizer
+    tokenizer: object
     action_horizon: int
     action_dim: int
 

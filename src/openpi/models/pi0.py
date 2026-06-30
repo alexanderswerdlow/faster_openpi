@@ -67,13 +67,16 @@ class Pi0(_model.BaseModel):
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
+        self.reuse_sampling_prefix = config.reuse_sampling_prefix
+        self.image_resolution = config.image_resolution
+        model_dtype = jnp.bfloat16 if jnp.dtype(config.dtype) == jnp.dtype("bfloat16") else config.dtype
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
         # TODO: rewrite gemma in NNX. For now, use bridge.
         llm = nnx_bridge.ToNNX(
             _gemma.Module(
                 configs=[paligemma_config, action_expert_config],
-                embed_dtype=config.dtype,
+                embed_dtype=model_dtype,
                 adarms=config.pi05,
             )
         )
@@ -81,10 +84,10 @@ class Pi0(_model.BaseModel):
         img = nnx_bridge.ToNNX(
             _siglip.Module(
                 num_classes=paligemma_config.width,
-                variant="So400m/14",
+                variant=config.siglip_variant,
                 pool_type="none",
                 scan=True,
-                dtype_mm=config.dtype,
+                dtype_mm=model_dtype,
             )
         )
         img.lazy_init(next(iter(config.fake_obs().images.values())), train=False, rngs=rngs)
@@ -190,7 +193,12 @@ class Pi0(_model.BaseModel):
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ) -> at.Float[at.Array, "*b ah"]:
         preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
-        observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
+        observation = _model.preprocess_observation(
+            preprocess_rng,
+            observation,
+            train=train,
+            image_resolution=self.image_resolution,
+        )
 
         batch_shape = actions.shape[:-2]
         noise = jax.random.normal(noise_rng, actions.shape)
@@ -222,19 +230,35 @@ class Pi0(_model.BaseModel):
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
     ) -> _model.Actions:
-        observation = _model.preprocess_observation(None, observation, train=False)
+        observation = _model.preprocess_observation(
+            None,
+            observation,
+            train=False,
+            image_resolution=self.image_resolution,
+        )
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
         dt = -1.0 / num_steps
-        batch_size = observation.state.shape[0]
+        prefix_batch_size = observation.state.shape[0]
         if noise is None:
-            noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+            noise = jax.random.normal(rng, (prefix_batch_size, self.action_horizon, self.action_dim))
+        batch_size = noise.shape[0]
+        assert batch_size % prefix_batch_size == 0, (noise.shape, observation.state.shape)
+        num_samples = batch_size // prefix_batch_size
+        assert self.pi05 or num_samples == 1, (noise.shape, observation.state.shape)
+        if self.pi05 and not self.reuse_sampling_prefix and num_samples > 1:
+            observation = jax.tree.map(lambda x: None if x is None else jnp.repeat(x, num_samples, axis=0), observation)
+            prefix_batch_size = observation.state.shape[0]
+            num_samples = 1
 
         # first fill KV cache with a forward pass of the prefix
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+        if num_samples > 1:
+            prefix_mask = jnp.repeat(prefix_mask, num_samples, axis=0)
+            kv_cache = jax.tree.map(lambda x: jnp.repeat(x, num_samples, axis=1), kv_cache)
 
         def step(carry):
             x_t, time = carry

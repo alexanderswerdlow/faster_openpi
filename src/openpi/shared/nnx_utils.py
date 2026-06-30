@@ -65,5 +65,5 @@ class PathRegex:
 
 def state_map(state: nnx.State, filter: nnx.filterlib.Filter, fn: Callable[[Any], Any]) -> nnx.State:
     """Apply a function to the leaves of the state that match the filter."""
-    filtered_keys = set(state.filter(filter).flat_state())
-    return state.map(lambda k, v: fn(v) if k in filtered_keys else v)
+    filtered_keys = set(nnx.to_flat_state(nnx.filter_state(state, filter)))
+    return nnx.map_state(lambda k, v: fn(v) if k in filtered_keys else v, state)
